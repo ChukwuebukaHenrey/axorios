@@ -62,7 +62,7 @@ async function prepareTurn({ channel, customerRef, text, start, windowEndsAt }: 
   const { conversationId, agentPaused } = await openConversation(store.storeId, channel, customerRef, windowEndsAt);
   await recordMessage(store.storeId, conversationId, "customer", text);
   if (agentPaused) return { silent: true }; // The seller has taken over.
-  if (!(await consumeDailyRequest(store.storeId))) return { reply: t.chat.busy, storeId: store.storeId };
+  if (!(await consumeDailyRequest(store.storeId, "chat"))) return { reply: t.chat.busy, storeId: store.storeId };
   return { agent: { store, conversationId } };
 }
 

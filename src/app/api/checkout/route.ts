@@ -1,3 +1,4 @@
+import { allowCheckoutAttempt, checkoutClientKey } from "@/lib/checkout-rate-limit";
 import { CheckoutBodySchema, CheckoutError, startWebCheckout } from "@/modules/orders";
 
 export const maxDuration = 30;
@@ -9,6 +10,9 @@ export async function POST(req: Request) {
 
   try {
     const { slug, items, deliveryNote } = body.data;
+    if (!(await allowCheckoutAttempt(checkoutClientKey(req, slug)))) {
+      return Response.json({ error: "rate_limited" }, { status: 429 });
+    }
     const { order } = await startWebCheckout(slug, items, deliveryNote);
     return Response.json({
       orderId: order.id,

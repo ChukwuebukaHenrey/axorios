@@ -24,7 +24,7 @@ export const creativeGenerate = inngest.createFunction(
     if (postIds.length === 0) return { posts: 0 };
 
     const copy = await step.run("write-copy", async () => {
-      if (!(await consumeDailyRequest(storeId))) throw new NonRetriableError("Daily request cap reached");
+      if (!(await consumeDailyRequest(storeId, "creative"))) throw new NonRetriableError("Daily request cap reached");
       return writeCampaignCopy(storeId, postIds.length, brief);
     });
 

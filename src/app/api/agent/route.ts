@@ -51,7 +51,7 @@ export async function POST(req: Request) {
 
   // The store comes from the thread (owner-checked) or the session's selected store, never from the model.
   const store = thread?.storeId ? { id: thread.storeId } : await getOrCreateStore(supabase, user.id, await storeChoice());
-  if (!(await consumeDailyRequest(store.id))) return Response.json({ error: "daily_limit" }, { status: 429 });
+  if (!(await consumeDailyRequest(store.id, "seller"))) return Response.json({ error: "daily_limit" }, { status: 429 });
 
   if (threadId && !thread) {
     thread = await createThread(supabase, user.id, newThread === "account" ? null : store.id, { id: threadId, messages });

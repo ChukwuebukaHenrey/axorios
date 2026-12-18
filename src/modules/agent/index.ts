@@ -3,6 +3,7 @@ export { writeCampaignCopy } from "./campaign-copy";
 export { ContextChipsSchema, describeContext } from "./context";
 export type { ContextChip } from "./context";
 export { consumeDailyRequest, DAILY_REQUEST_CAP } from "./limits";
+export type { QuotaBucket } from "./limits";
 export { PAGE_KEYS } from "./pages";
 export type { PageKey } from "./pages";
 export { runSalesAgent } from "./sales";

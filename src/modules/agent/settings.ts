@@ -65,9 +65,10 @@ export async function setToolPermission(
   value: ToolPermission,
 ): Promise<{ ok: boolean }> {
   if (!catalogEntry(toolName) || !allowedPermissions(toolName).includes(value)) return { ok: false };
-  const { data } = await supabase.from("account_settings").select("tool_permissions").eq("owner_id", ownerId).maybeSingle();
+  const db = serviceRoleClient();
+  const { data } = await db.from("account_settings").select("tool_permissions").eq("owner_id", ownerId).maybeSingle();
   const current = (data?.tool_permissions ?? {}) as Record<string, ToolPermission>;
-  const { error } = await supabase
+  const { error } = await db
     .from("account_settings")
     .upsert({ owner_id: ownerId, tool_permissions: { ...current, [toolName]: value }, updated_at: new Date().toISOString() });
   if (error) throw new Error(`Settings save failed: ${error.code}`);
@@ -76,7 +77,7 @@ export async function setToolPermission(
 }
 
 export async function setDisplayName(supabase: SupabaseClient<Database>, ownerId: string, name: string): Promise<void> {
-  const { error } = await supabase
+  const { error } = await serviceRoleClient()
     .from("account_settings")
     .upsert({ owner_id: ownerId, display_name: name || null, updated_at: new Date().toISOString() });
   if (error) throw new Error(`Settings save failed: ${error.code}`);

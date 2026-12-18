@@ -14,6 +14,35 @@ export type Database = {
   }
   public: {
     Tables: {
+      agent_usage: {
+        Row: {
+          bucket: string
+          day: string
+          store_id: string
+          used: number
+        }
+        Insert: {
+          bucket: string
+          day?: string
+          store_id: string
+          used?: number
+        }
+        Update: {
+          bucket?: string
+          day?: string
+          store_id?: string
+          used?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "agent_usage_store_id_fkey"
+            columns: ["store_id"]
+            isOneToOne: false
+            referencedRelation: "stores"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       account_settings: {
         Row: {
           display_name: string | null
@@ -250,6 +279,24 @@ export type Database = {
             referencedColumns: ["id"]
           },
         ]
+      }
+      checkout_attempts: {
+        Row: {
+          attempt_key: string
+          created_at: string
+          id: number
+        }
+        Insert: {
+          attempt_key: string
+          created_at?: string
+          id?: never
+        }
+        Update: {
+          attempt_key?: string
+          created_at?: string
+          id?: never
+        }
+        Relationships: []
       }
       channel_bindings: {
         Row: {
@@ -1626,6 +1673,18 @@ export type Database = {
       }
     }
     Views: {
+      live_stores: {
+        Row: {
+          brand_kit: Json
+          contact_channels: Json
+          currency: string
+          id: string
+          slug: string
+          status: string
+          store_language: string
+        }
+        Relationships: []
+      }
       order_items: {
         Row: {
           currency: string | null
@@ -1652,7 +1711,22 @@ export type Database = {
       }
     }
     Functions: {
+      consume_quota: { Args: { p_store_id: string; p_bucket: string; p_cap: number }; Returns: boolean }
+      is_live_store: { Args: { target: string }; Returns: boolean }
       owns_store: { Args: { target: string }; Returns: boolean }
+      settle_order: {
+        Args: {
+          p_order_id: string
+          p_store_id: string
+          p_capture_id: string
+          p_paid_at: string
+          p_customer_ref: string | null
+          p_fee_minor: number | null
+          p_net_minor: number | null
+          p_buyer_country: string | null
+        }
+        Returns: Json
+      }
     }
     Enums: {
       [_ in never]: never

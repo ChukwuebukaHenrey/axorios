@@ -28,6 +28,12 @@ function statusCopy(status: Order["status"]) {
   if (status === "paid") return { title: t.order.paidTitle, body: t.order.paidBody, tone: "success" as const };
   if (status === "approved") return { title: t.order.confirmingTitle, body: t.order.confirmingBody, tone: "pending" as const };
   if (status === "failed") return { title: t.order.failedTitle, body: t.order.failedBody, tone: "failed" as const };
+  if (status === "needs_review") return { title: t.order.needsReviewTitle, body: t.order.needsReviewBody, tone: "pending" as const };
+  if (status === "refunded") return { title: t.order.refundedTitle, body: t.order.refundedBody, tone: "pending" as const };
+  if (status === "partially_refunded") {
+    return { title: t.order.partialRefundTitle, body: t.order.partialRefundBody, tone: "pending" as const };
+  }
+  if (status === "cancelled") return { title: t.order.cancelledTitle, body: t.order.cancelledBody, tone: "failed" as const };
   return { title: t.order.unpaidTitle, body: t.order.unpaidBody, tone: "pending" as const };
 }
 

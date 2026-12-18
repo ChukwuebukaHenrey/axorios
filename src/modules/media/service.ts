@@ -13,6 +13,9 @@ import { autoTag, baseName, MAX_MEDIA_BYTES, normalizeTags, sniff, type MediaKin
 
 type Db = SupabaseClient<Database>;
 const BUCKET = "store-assets";
+const PRIVATE_BUCKET = "store-private";
+const PRIVATE_PREFIX = "private:";
+const SIGNED_TTL_SEC = 60 * 60;
 
 export class MediaError extends Error {
   constructor(
@@ -45,11 +48,11 @@ function nameFromUrl(url: string): string {
   return last.replace(/^[0-9a-f-]{36}--/, "") || last;
 }
 
-function toItem(row: Database["public"]["Tables"]["media"]["Row"]): MediaItem {
+function toItem(row: Database["public"]["Tables"]["media"]["Row"], url = row.url): MediaItem {
   return {
     id: row.id,
     name: nameFromUrl(row.url),
-    url: row.url,
+    url,
     kind: row.kind === "document" ? "document" : "image",
     tags: row.tags,
     productIds: row.product_ids,
@@ -57,6 +60,28 @@ function toItem(row: Database["public"]["Tables"]["media"]["Row"]): MediaItem {
     source: row.source,
     createdAt: row.created_at,
   };
+}
+
+function isPrivateUrl(url: string): boolean {
+  return url.startsWith(PRIVATE_PREFIX);
+}
+
+function privatePath(url: string): string {
+  return url.slice(PRIVATE_PREFIX.length);
+}
+
+/** Receipts and PDFs stay off the public bucket. Storefront art stays public. */
+function wantsPrivate(kind: MediaKind, tags: string[]): boolean {
+  return kind === "document" || tags.includes("receipt");
+}
+
+async function readableUrl(stored: string): Promise<string> {
+  if (!isPrivateUrl(stored)) return stored;
+  const { data, error } = await serviceRoleClient()
+    .storage.from(PRIVATE_BUCKET)
+    .createSignedUrl(privatePath(stored), SIGNED_TTL_SEC);
+  if (error || !data?.signedUrl) throw new Error("Media sign failed");
+  return data.signedUrl;
 }
 
 async function storeProducts(storeId: string) {
@@ -86,12 +111,15 @@ export async function uploadMedia(
   const safeName = (baseName(file.fileName).replace(/[^A-Za-z0-9 _-]+/g, "").trim().replace(/\s+/g, "-") || "file").slice(0, 60);
   const path = `${pathPrefix(ownerId)}${id}--${safeName}.${type.ext}`;
 
-  const storage = serviceRoleClient().storage.from(BUCKET);
+  const privateFile = wantsPrivate(type.kind, tags);
+  const bucket = privateFile ? PRIVATE_BUCKET : BUCKET;
+  const storage = serviceRoleClient().storage.from(bucket);
   const { error: upErr } = await storage.upload(path, file.bytes, { contentType: type.mime, upsert: false });
   if (upErr) throw new Error("Media upload failed");
-  const url = storage.getPublicUrl(path).data.publicUrl;
+  const url = privateFile ? `${PRIVATE_PREFIX}${path}` : storage.getPublicUrl(path).data.publicUrl;
 
-  const { data, error } = await supabase
+  // Owners may only read media rows (audit S1). The insert is pinned to the signed-in owner.
+  const { data, error } = await serviceRoleClient()
     .from("media")
     .insert({ id, owner_id: ownerId, store_id: storeId, url, kind: type.kind, tags, product_ids: productIds, source: "upload" })
     .select("*")
@@ -100,13 +128,13 @@ export async function uploadMedia(
     await storage.remove([path]);
     throw new Error(`Media save failed: ${error.code}`);
   }
-  return toItem(data);
+  return toItem(data, await readableUrl(data.url));
 }
 
 export async function listMedia(supabase: Db): Promise<MediaItem[]> {
   const { data, error } = await supabase.from("media").select("*").order("created_at", { ascending: false }).limit(500);
   if (error) throw new Error(`Media list failed: ${error.code}`);
-  return data.map(toItem);
+  return Promise.all(data.map(async (row) => toItem(row, await readableUrl(row.url))));
 }
 
 /** Where each file is used across the owner's stores: product photos, posts, logo and brand references. */
@@ -147,9 +175,9 @@ async function getOwn(supabase: Db, id: string) {
 
 /** The seller fixes tags by hand. Tags stay labels: normalised, capped, never read as instructions. */
 export async function setMediaTags(supabase: Db, id: string, tags: string[]): Promise<string[]> {
-  await getOwn(supabase, id);
+  const row = await getOwn(supabase, id);
   const clean = normalizeTags(tags);
-  const { error } = await supabase.from("media").update({ tags: clean }).eq("id", id);
+  const { error } = await serviceRoleClient().from("media").update({ tags: clean }).eq("id", id).eq("owner_id", row.owner_id);
   if (error) throw new Error(`Media update failed: ${error.code}`);
   return clean;
 }
@@ -159,8 +187,13 @@ export async function deleteMedia(supabase: Db, ownerId: string, id: string): Pr
   const row = await getOwn(supabase, id);
   const uses = (await mediaUsage(supabase, [{ id: row.id, url: row.url }])).get(row.id) ?? [];
   if (uses.length > 0) throw new MediaError("in_use", "This file is in use. Replace it there first.", uses.map((u) => `${u.kind}: ${u.label}`));
-  const { error } = await supabase.from("media").delete().eq("id", id);
+  const { error } = await serviceRoleClient().from("media").delete().eq("id", id).eq("owner_id", ownerId);
   if (error) throw new Error(`Media delete failed: ${error.code}`);
+  if (isPrivateUrl(row.url)) {
+    const path = privatePath(row.url);
+    if (path.startsWith(pathPrefix(ownerId))) await serviceRoleClient().storage.from(PRIVATE_BUCKET).remove([path]);
+    return;
+  }
   const marker = `/object/public/${BUCKET}/`;
   const path = decodeURIComponent(row.url.split(marker)[1] ?? "");
   if (path.startsWith(pathPrefix(ownerId))) await serviceRoleClient().storage.from(BUCKET).remove([path]);
@@ -175,5 +208,5 @@ export async function mediaForContext(storeId: string, id: string) {
     .eq("id", id)
     .maybeSingle();
   if (error) throw new Error(`Media read failed: ${error.code}`);
-  return data && { mediaId: data.id, file: nameFromUrl(data.url), kind: data.kind, tags: data.tags, productIds: data.product_ids, url: data.url };
+  return data && { mediaId: data.id, file: nameFromUrl(data.url), kind: data.kind, tags: data.tags, productIds: data.product_ids, url: await readableUrl(data.url) };
 }

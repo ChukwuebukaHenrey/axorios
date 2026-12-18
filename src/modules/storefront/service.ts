@@ -38,11 +38,11 @@ async function assemble(store: StoreRow, config: SiteConfig | null) {
 /** A live store by its public slug. Reads go through row-level security, which only exposes live stores. */
 export const getLiveStorefront = cache(async (slug: string) => {
   const supabase = await createServerSupabase();
+  // Public view: live stores only, and only the columns a buyer may see (audit S2).
   const { data: store, error } = await supabase
-    .from("stores")
+    .from("live_stores")
     .select(STORE_COLUMNS)
     .eq("slug", slug)
-    .eq("status", "live")
     .maybeSingle();
   if (error) throw new Error(`Store read failed: ${error.code}`);
   if (!store) return null;

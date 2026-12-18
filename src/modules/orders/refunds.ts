@@ -116,7 +116,8 @@ export async function executeRefund(
       completed_at: result.status === "completed" ? new Date().toISOString() : null,
     })
     .eq("id", id);
-  if (result.status !== "failed") await applyToOrder(storeId, orderId, plan.amountMinor, plan.storeAmountMinor);
+  // Only completed refunds change order totals (audit F7). Pending waits for the webhook.
+  if (result.status === "completed") await applyToOrder(storeId, orderId, plan.amountMinor, plan.storeAmountMinor);
   await db.from("activity_log").insert({
     owner_id: (await db.from("stores").select("owner_id").eq("id", storeId).single()).data!.owner_id,
     store_id: storeId,
@@ -159,10 +160,16 @@ async function applyToOrder(storeId: string, orderId: string, chargeMinor: numbe
  */
 export async function confirmRefundFromProvider(event: { refundId: string; captureId: string | null; amountMinor: number; currency: string; status: string }) {
   const db = serviceRoleClient();
-  const { data: known } = await db.from("refunds").select("id, status").eq("paypal_refund_id", event.refundId).maybeSingle();
+  const { data: known } = await db
+    .from("refunds")
+    .select("id, status, store_id, order_id, amount_minor, store_amount_minor")
+    .eq("paypal_refund_id", event.refundId)
+    .maybeSingle();
   if (known) {
     if (known.status !== "completed" && event.status === "COMPLETED") {
       await db.from("refunds").update({ status: "completed", completed_at: new Date().toISOString() }).eq("id", known.id);
+      // Pending → completed: apply totals once (audit F7).
+      await applyToOrder(known.store_id, known.order_id, known.amount_minor, known.store_amount_minor);
     }
     return "confirmed";
   }
@@ -189,6 +196,7 @@ export async function confirmRefundFromProvider(event: { refundId: string; captu
   });
   if (error?.code === "23505") return "confirmed";
   if (error) throw new Error(`Refund save failed: ${error.code}`);
-  await applyToOrder(order.store_id, order.id, plan.amountMinor, plan.storeAmountMinor);
+  // External refunds only change order totals when PayPal says completed (audit F7).
+  if (event.status === "COMPLETED") await applyToOrder(order.store_id, order.id, plan.amountMinor, plan.storeAmountMinor);
   return "recorded";
 }

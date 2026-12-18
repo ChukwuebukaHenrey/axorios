@@ -7,10 +7,11 @@ import { formatMinor } from "@/lib/money";
 import { serviceRoleClient } from "@/lib/supabase/service-role";
 import { BrandKitSchema } from "@/modules/brand";
 import { getChannel } from "@/modules/channels";
-import { decrementStock, listProducts } from "@/modules/catalog";
+import { listProducts } from "@/modules/catalog";
 import { contactFromCheckout } from "@/modules/customers";
 import { isChargeable, paymentProvider, quote } from "@/modules/payments";
 import { CheckoutError, OrderLineSchema, priceCart, vatFor, type CartItem, type OrderLine } from "./schema";
+import { canSettleStatus } from "./settleable";
 
 type OrderRow = Database["public"]["Tables"]["orders"]["Row"];
 
@@ -145,7 +146,14 @@ export async function listSellerOrders(supabase: SupabaseClient<Database>, store
   return data.map(toOrder);
 }
 
-export const ORDER_LIST_STATUSES = ["paid", "approved", "failed", "refunded", "partially_refunded"] as const;
+export const ORDER_LIST_STATUSES = [
+  "paid",
+  "approved",
+  "failed",
+  "needs_review",
+  "refunded",
+  "partially_refunded",
+] as const;
 export const ORDERS_PAGE_SIZE = 25;
 
 /**
@@ -230,44 +238,56 @@ async function notifyPaidInChat(row: OrderRow): Promise<void> {
 }
 
 async function markPaid(order: Order, { captureId, payerEmail, payerCountry, feeMinor, netMinor }: Captured): Promise<Order> {
-  const { data, error } = await serviceRoleClient()
-    .from("orders")
-    .update({
-      status: "paid",
-      paypal_capture_id: captureId,
-      paid_at: new Date().toISOString(),
-      customer_ref: order.customer_ref ?? payerEmail ?? null,
-      // Exact PayPal fee and net from the capture, in the captured currency (spec v2, Money).
-      paypal_fee_minor: feeMinor ?? null,
-      paypal_net_minor: netMinor ?? null,
-      buyer_country: payerCountry && /^[A-Z]{2}$/.test(payerCountry) ? payerCountry : null,
-    })
-    .eq("id", order.id)
-    .eq("store_id", order.store_id)
-    .neq("status", "paid")
-    .select("*");
-  if (error) throw new Error(`Mark paid failed: ${error.code}`);
-  const [updated] = data;
-  if (!updated) return (await getOrder(order.store_id, order.id)) ?? order;
-  await decrementStock(order.store_id, order.items);
-  await notifyPaidInChat(updated as OrderRow);
-  // A buyer from checkout becomes a contact with an order-updates consent (spec v2, Customers). Never blocks the sale.
-  try {
-    const contactId = await contactFromCheckout(order.store_id, { orderId: order.id, email: payerEmail, country: payerCountry });
-    if (contactId) updated.contact_id = contactId;
-  } catch (e) {
-    console.error(`Contact from checkout failed on order ${order.id}: ${(e as Error).message}`);
+  const paidAt = new Date().toISOString();
+  const customerRef = order.customer_ref ?? payerEmail ?? null;
+  const buyerCountry = payerCountry && /^[A-Z]{2}$/.test(payerCountry) ? payerCountry : null;
+
+  // Atomic paid + stock (audit F4). Refuses non-settleable statuses (audit F1).
+  const { data, error } = await serviceRoleClient().rpc("settle_order", {
+    p_order_id: order.id,
+    p_store_id: order.store_id,
+    p_capture_id: captureId,
+    p_paid_at: paidAt,
+    p_customer_ref: customerRef,
+    p_fee_minor: feeMinor ?? null,
+    p_net_minor: netMinor ?? null,
+    p_buyer_country: buyerCountry,
+  });
+  if (error) {
+    if (error.message?.includes("order_not_settleable") || error.code === "P0001") {
+      return (await getOrder(order.store_id, order.id)) ?? order;
+    }
+    throw new Error(`Mark paid failed: ${error.code ?? error.message}`);
+  }
+  const payload = data as { order: OrderRow; newly_paid: boolean } | null;
+  if (!payload?.order) return (await getOrder(order.store_id, order.id)) ?? order;
+  const updated = payload.order;
+  // Stock already moved inside settle_order. Side effects only on the first successful settle.
+  if (payload.newly_paid) {
+    await notifyPaidInChat(updated);
+    try {
+      const contactId = await contactFromCheckout(order.store_id, { orderId: order.id, email: payerEmail, country: payerCountry });
+      if (contactId) updated.contact_id = contactId;
+    } catch (e) {
+      console.error(`Contact from checkout failed on order ${order.id}: ${(e as Error).message}`);
+    }
   }
   return toOrder(updated);
 }
 
-async function setStatus(order: Order, status: "approved" | "failed", captureId?: string): Promise<Order> {
+const SETTLEABLE_FOR_UPDATE = ["pending", "approved", "failed"] as const;
+
+async function setStatus(
+  order: Order,
+  status: "approved" | "failed" | "needs_review",
+  captureId?: string,
+): Promise<Order> {
   const { data, error } = await serviceRoleClient()
     .from("orders")
     .update({ status, ...(captureId && { paypal_capture_id: captureId }) })
     .eq("id", order.id)
     .eq("store_id", order.store_id)
-    .neq("status", "paid")
+    .in("status", [...SETTLEABLE_FOR_UPDATE])
     .select("*");
   if (error) throw new Error(`Order update failed: ${error.code}`);
   return data[0] ? toOrder(data[0]) : order;
@@ -275,17 +295,19 @@ async function setStatus(order: Order, status: "approved" | "failed", captureId?
 
 /** Captures if the buyer has approved, and records the outcome. Safe to run any number of times. */
 export async function settleOrder(order: Order): Promise<Order> {
-  if (order.status === "paid" || !order.paypal_order_id) return order;
+  if (!order.paypal_order_id) return order;
+  // Refunded / cancelled / needs_review / already paid must never capture again (audit F1).
+  if (!canSettleStatus(order.status)) return order;
 
   const result = await paymentProvider().capture(order.paypal_order_id);
   if (result.status === "pending") return setStatus(order, "approved", result.captureId);
   if (result.status === "declined") return setStatus(order, "failed");
   if (result.status === "not_approved") return order;
 
-  // PayPal's word on what was taken must match what this order asked for.
+  // Money taken but amount wrong: review, not a silent "failed" (audit F5).
   if (result.amountMinor !== order.charge_total_minor || result.currency !== order.charge_currency) {
     console.error(`Capture amount mismatch on order ${order.id}`);
-    return setStatus(order, "failed", result.captureId);
+    return setStatus(order, "needs_review", result.captureId);
   }
   return markPaid(order, result);
 }

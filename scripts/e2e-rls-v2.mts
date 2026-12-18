@@ -56,6 +56,46 @@ const { error: writeError } = await seller.from("labels").insert({ store_id: b.s
 console.log(`${writeError ? "ok  " : "FAIL"} labels insert into B's store is refused`);
 if (!writeError) failures++;
 
+// Phase B: an owner cannot PATCH protected store columns through the anon key (audit S1).
+const { data: ownStore } = await seller.from("stores").select("id, slug, status, is_demo, agent_requests_today").eq("owner_id", a).limit(1).maybeSingle();
+if (!ownStore) {
+  console.log("FAIL owner store missing for write probe");
+  failures++;
+} else {
+  const before = { ...ownStore };
+  const probes: [string, Record<string, unknown>][] = [
+    ["agent_requests_today", { agent_requests_today: 0 }],
+    ["status", { status: before.status === "live" ? "draft" : "live" }],
+    ["slug", { slug: `rls-${Date.now()}`.slice(0, 20) }],
+    ["is_demo", { is_demo: !before.is_demo }],
+  ];
+  for (const [column, patch] of probes) {
+    const { data, error } = await seller.from("stores").update(patch).eq("id", ownStore.id).select("id");
+    const wrote = !error && (data?.length ?? 0) > 0;
+    console.log(`${wrote ? "FAIL" : "ok  "} owner cannot update ${column}`);
+    if (wrote) failures++;
+  }
+  const { data: after } = await admin.from("stores").select("slug, status, is_demo, agent_requests_today").eq("id", ownStore.id).single();
+  const unchanged =
+    after &&
+    after.slug === before.slug &&
+    after.status === before.status &&
+    after.is_demo === before.is_demo &&
+    after.agent_requests_today === before.agent_requests_today;
+  console.log(`${unchanged ? "ok  " : "FAIL"} protected store columns unchanged after owner PATCH`);
+  if (!unchanged) failures++;
+}
+
+// Anon must not read a live store's owner_id from the stores table (audit S2).
+const anon = createClient(url, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!, { auth: { persistSession: false } });
+const { data: leakedStores } = await anon.from("stores").select("id, owner_id").eq("status", "live").limit(5);
+const storeLeak = (leakedStores ?? []).length;
+console.log(`${storeLeak === 0 ? "ok  " : "FAIL"} anon sees ${storeLeak} live store rows on stores`);
+if (storeLeak > 0) failures++;
+const { error: ownerColError } = await anon.from("live_stores").select("owner_id").limit(1);
+console.log(`${ownerColError ? "ok  " : "FAIL"} live_stores has no owner_id column`);
+if (!ownerColError) failures++;
+
 // Clean up B's probe rows.
 for (const [table] of inserts.reverse()) {
   const column = ["withdrawals", "media", "activity_log", "ai_threads"].includes(table) ? "owner_id" : "store_id";
